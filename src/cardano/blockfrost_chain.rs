@@ -2876,12 +2876,20 @@ impl CardanoChain for BlockfrostCardanoChain {
                 out.reverse();
                 let cap = self.recognised_retired_keys();
                 if out.len() > cap {
-                    warn!(
-                        "[treasury] {} retired peg-in key(s) beyond the most recent {cap} are no \
-                         longer recognised; a deposit under one is past its own refund timeout \
-                         and reads as another bridge's",
-                        out.len() - cap,
-                    );
+                    // `info`, once per change: with a key per bridge epoch the
+                    // count only grows, and nothing about it can be acted on — a
+                    // deposit under a dropped key is past its own refund timeout.
+                    // As a `warn` on every scan it reached Discord every batch.
+                    static REPORTED: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(usize::MAX);
+                    let dropped = out.len() - cap;
+                    if count_changed(&REPORTED, dropped) {
+                        info!(
+                            "[treasury] {dropped} retired peg-in key(s) beyond the most recent \
+                             {cap} are no longer recognised; a deposit under one is past its own \
+                             refund timeout and reads as another bridge's",
+                        );
+                    }
                     out.truncate(cap);
                 }
                 out
@@ -3587,6 +3595,30 @@ impl TmScan {
     }
 }
 
+/// Whether `txid` is reported for the first time this process.
+///
+/// A dead TM stays on Cardano until its creator garbage-collects it, so every
+/// batch scan finds it again and the reason stays true. Warning on each scan
+/// sent the same lines to the Discord relay every three hours for ever, and
+/// the operator can do nothing about them. The first sighting is news; the
+/// repeats go to `debug`.
+fn first_sighting(seen: &Mutex<HashSet<bitcoin::Txid>>, txid: bitcoin::Txid) -> bool {
+    match seen.lock() {
+        Ok(mut seen) => seen.insert(txid),
+        // A poisoned lock must not silence a warning; say it again instead.
+        Err(_) => true,
+    }
+}
+
+/// Whether `count` differs from the last count reported through `last`, and
+/// record it as reported.
+fn count_changed(last: &std::sync::atomic::AtomicUsize, count: usize) -> bool {
+    last.swap(count, std::sync::atomic::Ordering::Relaxed) != count
+}
+
+static STALE_TMS_REPORTED: std::sync::LazyLock<Mutex<HashSet<bitcoin::Txid>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 /// Scan every marker-token (`asset_unit`) TM UTxO at `address` via Blockfrost and
 /// parse the datums. Uses a fresh HTTP client per call (the pooled keep-alive
 /// goes stale across the staggered-start DKG wait). Unparseable datums are logged
@@ -3703,11 +3735,21 @@ pub async fn scan_tm_utxos(
                     tm.block_time = Some(bt);
                     let age = now.saturating_sub(bt);
                     if age > deadline as i64 {
-                        warn!(
-                            "[tm-scan] Unconfirmed TM {} unconfirmed for {age}s (> {deadline}s \
-                             deadline) — treating as dead/stale, ignoring",
-                            tm.btc_txid
-                        );
+                        if first_sighting(&STALE_TMS_REPORTED, tm.btc_txid) {
+                            warn!(
+                                "[tm-scan] Unconfirmed TM {} unconfirmed for {age}s (> {deadline}s \
+                                 deadline) — treating as dead/stale, ignoring. Reported once; \
+                                 its creator may garbage-collect the record 30 days after it was \
+                                 posted",
+                                tm.btc_txid
+                            );
+                        } else {
+                            debug!(
+                                "[tm-scan] Unconfirmed TM {} still past the {deadline}s deadline \
+                                 ({age}s) — ignored",
+                                tm.btc_txid
+                            );
+                        }
                         stale.insert(tm.btc_txid);
                     }
                 }
@@ -3833,18 +3875,40 @@ fn own_movement_verdict(
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockfrostCardanoChain, DkgFaultBanFlow, OwnMovement, own_movement_verdict,
-        viable_in_flight_spends,
+        BlockfrostCardanoChain, DkgFaultBanFlow, OwnMovement, count_changed, first_sighting,
+        own_movement_verdict, viable_in_flight_spends,
     };
     use crate::cardano::treasury_datum::UnconfirmedTm;
     use crate::epoch::state::Roster;
     use bitcoin::hashes::Hash as _;
     use bitcoin::{Amount, OutPoint, ScriptBuf, Txid};
     use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
     fn txid(byte: u8) -> Txid {
         Txid::from_byte_array([byte; 32])
+    }
+
+    /// A dead TM stays dead, and every batch scan finds it again. Only the
+    /// first sighting is news; the operator cannot act on the repeats.
+    #[test]
+    fn a_stale_tm_is_news_only_the_first_time() {
+        let seen = Mutex::new(HashSet::new());
+        assert!(first_sighting(&seen, txid(1)));
+        assert!(!first_sighting(&seen, txid(1)));
+        assert!(first_sighting(&seen, txid(2)), "another TM is still news");
+    }
+
+    /// The retired-key count grows by one per epoch and is otherwise the same
+    /// on every scan, so a line is worth writing only when it moved.
+    #[test]
+    fn the_retired_key_count_is_reported_only_when_it_changes() {
+        let last = AtomicUsize::new(usize::MAX);
+        assert!(count_changed(&last, 75));
+        assert!(!count_changed(&last, 75));
+        assert!(count_changed(&last, 76));
     }
 
     /// A movement spending `head`, submitted `age` ago, in the shape the verdict
